@@ -41,17 +41,30 @@ def surface_hit(pm,ray,lm):
  if not good.any():return None
  coords=np.argwhere(good); dist=along[good]; perp=residual[good]; best=np.argmin(dist+.5*perp)
  y,x=coords[best]; return (float((x+.5)/W),float((y+.5)/H),float(dist[best]),float(perp[best]))
-def segment(im,hit,lm,enc,dec):
+def segment(im,hit,lm,enc,dec,pm,ray):
  H,W=im.shape[:2]; scale=1024/max(H,W); rh,rw=round(H*scale),round(W*scale)
  rgb=cv2.resize(im,(rw,rh))[:,:,::-1].astype(np.float32)
  emb=enc.run(None,{'input_image':np.ascontiguousarray(rgb)})[0]
  tip=np.array(lm)[8,:2]; palm=np.array(lm)[0,:2]
  pts=np.array([[hit[0]*rw,hit[1]*rh],[tip[0]*rw,tip[1]*rh],[palm[0]*rw,palm[1]*rh]],np.float32)
  masks,scores,_=dec.run(None,{'image_embeddings':emb,'point_coords':pts[None],'point_labels':np.array([[1,0,0]],np.float32),'mask_input':np.zeros((1,1,256,256),np.float32),'has_mask_input':np.zeros(1,np.float32),'orig_im_size':np.array([H,W],np.float32)})
+ # Require support from actual nearby 3D points, not exact mask membership
+ # of a single quantized hit pixel. The ray itself is never modified.
+ o,d=ray; delta=pm-o; along=delta@d; residual=np.linalg.norm(delta-along[...,None]*d,axis=-1)
+ ph,pw=pm.shape[:2]
+ hand=np.zeros((ph,pw),np.uint8)
+ pts=np.rint(np.asarray(lm)[:,:2]*[pw-1,ph-1]).astype(np.int32)
+ cv2.fillConvexPoly(hand,cv2.convexHull(pts),1)
+ hand=cv2.dilate(hand,np.ones((9,9),np.uint8))
+ support=np.isfinite(residual)&(along>max(.06,hit[2]-.04))&(along<hit[2]+.12)&(residual<.025+.035*along)&(hand==0)
  choices=[]
  for mask,score in zip(masks[0],scores[0]):
   m=mask>0; hh,ww=m.shape; y,x=np.nonzero(m)
-  if len(x)==0 or m.mean()>.65 or m.mean()<.0005 or not m[min(hh-1,int(hit[1]*hh)),min(ww-1,int(hit[0]*ww))]:continue
+  if len(x)==0 or m.mean()>.65 or m.mean()<.0005 or score<.72:continue
+  reduced=cv2.resize(m.astype(np.uint8),(pw,ph),interpolation=cv2.INTER_NEAREST)>0
+  if np.count_nonzero(reduced&support)<3:continue
+  # A candidate mask occupying the actual hand hull is not an object target.
+  if np.count_nonzero(reduced&(hand>0))/max(1,np.count_nonzero(hand))>.25:continue
   choices.append((float(score),[float(x.min()/ww),float(y.min()/hh),float((x.max()+1)/ww),float((y.max()+1)/hh)],m))
  return max(choices,key=lambda x:x[0]) if choices else None
 def measured_joint_ray(lm, pm, focal, wh):
@@ -124,7 +137,7 @@ def main():
                         hit=surface_hit(pm,ray,lm)
                         stats["hit"]=hit
                         if hit:
-                            mask=segment(im,hit,lm,enc,dec)
+                            mask=segment(im,hit,lm,enc,dec,pm,ray)
                             if mask:
                                 score,box,_=mask
                                 stats.update(mask_score=score,box=box,
